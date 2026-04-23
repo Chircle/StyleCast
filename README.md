@@ -99,9 +99,3 @@ src/
 ## No API Keys Required
 
 City search and geocoding use the [Open-Meteo Geocoding API](https://open-meteo.com/en/docs/geocoding-api) — free, no registration. Climate normals are built-in for a curated set of cities; dynamic profiles are synthesised from latitude for all others.
-
----
-
-## License
-
-MIT
