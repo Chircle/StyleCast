@@ -113,17 +113,24 @@ function MoodSlider({ value, onChange, t }) {
   );
 }
 
-function StyleChips({ value, onChange, t, options }) {
+function StyleChips({ value, onChange, t, options, groups }) {
   return (
     <div className="chip-row">
       <span className="mono label">{t.style}</span>
-      <div className="chips">
-        {options.map(s => (
-          <button key={s}
-            className={`chip ${value === s ? 'is-on' : ''}`}
-            onClick={() => onChange(s)}>
-            <span className="serif">{s}</span>
-          </button>
+      <div className="chip-groups">
+        {(groups || [{ label: null, styles: options }]).map(g => (
+          <div key={g.label || 'all'} className="chip-group">
+            {g.label && <span className="mono kicker chip-group-label">{g.label}</span>}
+            <div className="chips">
+              {g.styles.map(s => (
+                <button key={s}
+                  className={`chip ${value === s ? 'is-on' : ''}`}
+                  onClick={() => onChange(s)}>
+                  <span className="serif">{s}</span>
+                </button>
+              ))}
+            </div>
+          </div>
         ))}
       </div>
     </div>

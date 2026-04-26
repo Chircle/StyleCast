@@ -177,39 +177,95 @@
 
   function daysBetween(a, b) { return Math.round((b - a) / 86400000); }
 
+  /* ------------------------------------------------------------------ */
+  /*  Live weather — Open-Meteo Forecast API cache layer                  */
+  /* ------------------------------------------------------------------ */
+
+  const _weatherCache = new Map(); // cityId → { daily: { 'YYYY-MM-DD': {high,low,precipProb,wind} }, fetchedAt }
+  const CACHE_TTL = 30 * 60 * 1000; // 30 minutes
+
+  async function fetchLiveWeather(cityId) {
+    const city = CITIES[cityId];
+    if (!city || city.lat == null || city.lon == null) return;
+    const existing = _weatherCache.get(cityId);
+    if (existing && Date.now() - existing.fetchedAt < CACHE_TTL) return;
+    const url = `https://api.open-meteo.com/v1/forecast?latitude=${city.lat}&longitude=${city.lon}` +
+      `&daily=temperature_2m_max,temperature_2m_min,precipitation_probability_max,wind_speed_10m_max` +
+      `&timezone=auto&forecast_days=16`;
+    const res = await fetch(url);
+    if (!res.ok) return;
+    const json = await res.json();
+    const daily = {};
+    const times = json.daily && json.daily.time;
+    if (!times) return;
+    for (let i = 0; i < times.length; i++) {
+      daily[times[i]] = {
+        high: json.daily.temperature_2m_max[i],
+        low:  json.daily.temperature_2m_min[i],
+        precipProb: (json.daily.precipitation_probability_max[i] || 0) / 100,
+        wind: json.daily.wind_speed_10m_max[i] || 10,
+      };
+    }
+    _weatherCache.set(cityId, { daily, fetchedAt: Date.now() });
+  }
+
+  async function prefetchWeather(route) {
+    if (!route || !route.length) return;
+    const ids = [...new Set(route.map(s => s.cityId))];
+    await Promise.all(ids.map(id => fetchLiveWeather(id).catch(() => {})));
+  }
+
   function forecast(cityId, date) {
     const city = CITIES[cityId];
-    if (!city) return null;
     const d = date instanceof Date ? date : new Date(date);
+    if (!city) {
+      // Return safe fallback so callers never crash on null
+      const dateStr = isNaN(d.getTime()) ? '' : d.toISOString().slice(0, 10);
+      return { date: dateStr, city: cityId, temp: 18, tempHigh: 22, tempLow: 14, precip: 0.2, wind: 8, source: 'fallback', confidence: 0 };
+    }
+    const dateStr = d.toISOString().slice(0, 10);
     const month = d.getMonth();
-    const dayOfMonth = d.getDate();
-    const high = city.highs[month];
-    const low = city.lows[month];
-    const baseTemp = (high * 0.65 + low * 0.35);
-    const baseRain = city.rainProb[month];
 
-    const seed = hashSeed(`${cityId}-${d.getFullYear()}-${month}-${dayOfMonth}`);
-    const rand = seededRandom(seed);
-    const tempJitter = (rand() - 0.5) * 4;       // ±2°C
-    const rainJitter = (rand() - 0.5) * 0.2;     // ±0.1
+    // Try live cache first
+    const cached = _weatherCache.get(cityId);
+    const live = cached && cached.daily && cached.daily[dateStr];
 
-    const temp = +(baseTemp + tempJitter).toFixed(1);
-    const tempHigh = +(high + tempJitter * 0.7).toFixed(1);
-    const tempLow = +(low + tempJitter * 0.4).toFixed(1);
-    const precip = Math.max(0, Math.min(1, baseRain + rainJitter));
-    const wind = +(5 + rand() * 18).toFixed(1);
+    let tempHigh, tempLow, temp, precip, wind, source, confidence;
 
-    const today = new Date(); today.setHours(0, 0, 0, 0);
-    const diff = daysBetween(today, d);
-    const source = diff <= 14 && diff >= 0 ? 'live-forecast' : (diff < 0 ? 'observed' : 'climate-normal');
-    const confidence = diff <= 14 && diff >= 0 ? 0.92 - diff * 0.03 : 0.62;
+    if (live) {
+      tempHigh = +live.high.toFixed(1);
+      tempLow  = +live.low.toFixed(1);
+      temp     = +(tempHigh * 0.65 + tempLow * 0.35).toFixed(1);
+      precip   = live.precipProb;
+      wind     = +live.wind.toFixed(1);
+      source   = 'live-forecast';
+      confidence = 0.92;
+    } else {
+      // Fallback: climate normals + seeded jitter
+      const dayOfMonth = d.getDate();
+      const high = city.highs[month];
+      const low = city.lows[month];
+      const baseTemp = (high * 0.65 + low * 0.35);
+      const baseRain = city.rainProb[month];
+      const seed = hashSeed(`${cityId}-${d.getFullYear()}-${month}-${dayOfMonth}`);
+      const rand = seededRandom(seed);
+      const tempJitter = (rand() - 0.5) * 4;
+      const rainJitter = (rand() - 0.5) * 0.2;
+      tempHigh = +(high + tempJitter * 0.7).toFixed(1);
+      tempLow  = +(low + tempJitter * 0.4).toFixed(1);
+      temp     = +(baseTemp + tempJitter).toFixed(1);
+      precip   = Math.max(0, Math.min(1, baseRain + rainJitter));
+      wind     = +(5 + rand() * 18).toFixed(1);
+      source   = 'climate-normal';
+      confidence = 0.62;
+    }
 
     return {
-      date: d.toISOString().slice(0, 10),
+      date: dateStr,
       city: cityId,
       temp, tempHigh, tempLow,
       precip, wind,
-      source, confidence: +confidence.toFixed(2),
+      source, confidence,
     };
   }
 
@@ -228,6 +284,8 @@
     const avgLow = out.reduce((s, f) => s + f.tempLow, 0) / out.length;
     const avgPrecip = out.reduce((s, f) => s + f.precip, 0) / out.length;
     const anyRain = out.some(f => f.precip > 0.4);
+    const liveDays = out.filter(f => f.source === 'live-forecast').length;
+    const tripSource = liveDays === out.length ? 'live-forecast' : liveDays > 0 ? 'mixed' : 'climate-normal';
     return {
       city: cityId, days, daily: out,
       avgTemp: +avgTemp.toFixed(1),
@@ -235,94 +293,184 @@
       avgLow: +avgLow.toFixed(1),
       avgPrecip: +avgPrecip.toFixed(2),
       anyRain,
-      source: out[0].source,
+      source: tripSource,
     };
   }
 
   /* ------------------------------------------------------------------ */
-  /*  Thermal layering — 3 schichten                                     */
+  /*  Generative wardrobe engine                                         */
+  /*  Archetypes × Fabrics × Cuts × Patterns × Colors, combined at      */
+  /*  runtime via weighted style profiles for thousands of combos.       */
   /* ------------------------------------------------------------------ */
 
-  // Garments tagged by style profile + layer + temp range
-  // A compact wardrobe dictionary. The outfit generator mixes pieces to hit temperature bands.
-  const WARDROBE = {
-    base: [
-      { id: 'silk-tee', name: 'Silk crew tee',           styles: ['minimalist','parisienne','avantgarde'],              warmth: 1, colors:['ivory','black','navy'], pattern:'plain' },
-      { id: 'merino-tank', name: 'Merino tank',          styles: ['minimalist','utility'],                               warmth: 1, colors:['black','grey','olive'], pattern:'plain' },
-      { id: 'cotton-tee', name: 'Oversized cotton tee',  styles: ['minimalist','kawaii','utility','avantgarde'],         warmth: 1, colors:['white','cream','grey'], pattern:'plain' },
-      { id: 'stripe-tee', name: 'Breton stripe tee',     styles: ['parisienne','minimalist','kawaii'],                   warmth: 1, colors:['navy','ivory','red'], pattern:'stripe' },
-      { id: 'ribbed-ls', name: 'Ribbed long sleeve',     styles: ['minimalist','parisienne'],                            warmth: 2, colors:['bone','chocolate','black'], pattern:'plain' },
-      { id: 'thermal-ls', name: 'Thermal base layer',    styles: ['utility','minimalist','avantgarde'],                  warmth: 3, colors:['black','charcoal'], pattern:'plain' },
-      { id: 'lace-cami', name: 'Silk lace cami',         styles: ['parisienne','kawaii'],                                warmth: 1, colors:['blush','black','ivory'], pattern:'plain' },
-      { id: 'print-blouse', name: 'Printed silk blouse',  styles: ['parisienne','avantgarde','kawaii'],                   warmth: 1, colors:['ivory','blush','navy'], pattern:'floral' },
-    ],
-    mid: [
-      { id: 'button-ox', name: 'Oxford button-down',     styles: ['minimalist','parisienne','utility'],                  warmth: 2, colors:['white','sky','cream'], pattern:'plain' },
-      { id: 'check-shirt', name: 'Gingham check shirt',  styles: ['parisienne','kawaii','utility'],                      warmth: 2, colors:['sky','rose','cream'], pattern:'check' },
-      { id: 'wool-knit', name: 'Fine-gauge wool knit',   styles: ['minimalist','parisienne'],                            warmth: 3, colors:['camel','charcoal','bone'], pattern:'plain' },
-      { id: 'cashmere-ck', name: 'Cashmere crewneck',    styles: ['minimalist','parisienne'],                            warmth: 3, colors:['navy','camel','ivory'], pattern:'plain' },
-      { id: 'cardigan', name: 'Boxy cardigan',           styles: ['kawaii','parisienne'],                                warmth: 3, colors:['butter','rose','ecru'], pattern:'plain' },
-      { id: 'fair-isle', name: 'Fair Isle knit',          styles: ['kawaii','parisienne','utility'],                      warmth: 4, colors:['cream','navy','rust'], pattern:'geo' },
-      { id: 'denim-shirt','name':'Raw denim overshirt',  styles: ['utility','minimalist'],                               warmth: 2, colors:['indigo','washed'], pattern:'plain' },
-      { id: 'sweatshirt', name: 'Heavy cotton sweatshirt',styles: ['kawaii','utility'],                                  warmth: 2, colors:['grey-marl','cream'], pattern:'plain' },
-      { id: 'draped-shirt','name':'Draped asymmetric shirt',styles: ['avantgarde','minimalist'],                         warmth: 2, colors:['black','stone'], pattern:'plain' },
-    ],
-    outer: [
-      { id: 'trench', name: 'Cotton trench coat',        styles: ['parisienne','minimalist'],                            warmth: 3, colors:['khaki','stone','black'], pattern:'plain' },
-      { id: 'wool-coat', name: 'Double-breasted wool coat',styles:['parisienne','minimalist','avantgarde'],              warmth: 5, colors:['camel','charcoal','navy'], pattern:'plain' },
-      { id: 'puffer', name: 'Cropped down puffer',       styles: ['utility','kawaii','minimalist'],                      warmth: 5, colors:['black','silver','cream'], pattern:'plain' },
-      { id: 'leather', name: 'Leather car coat',         styles: ['avantgarde','minimalist'],                            warmth: 4, colors:['black','oxblood'], pattern:'plain' },
-      { id: 'shell', name: 'Technical shell',            styles: ['utility','avantgarde'],                               warmth: 2, colors:['slate','black','olive'], pattern:'plain' },
-      { id: 'blazer', name: 'Unstructured blazer',       styles: ['minimalist','parisienne','utility'],                  warmth: 2, colors:['charcoal','ecru','black'], pattern:'check' },
-      { id: 'cocoon', name: 'Cocoon wool cape',          styles: ['avantgarde','parisienne'],                            warmth: 4, colors:['black','camel'], pattern:'plain' },
-    ],
-    bottom: [
-      { id: 'wool-trouser', name: 'Wool wide trouser',   styles: ['minimalist','parisienne','avantgarde'],               warmth: 3, colors:['charcoal','camel','black'], pattern:'plain' },
-      { id: 'straight-jean','name':'Straight-leg jean',  styles: ['minimalist','parisienne','utility','kawaii'],          warmth: 2, colors:['indigo','ecru','black'], pattern:'plain' },
-      { id: 'pleated-skirt','name':'Pleated midi skirt', styles: ['kawaii','parisienne','minimalist'],                   warmth: 1, colors:['black','butter','navy'], pattern:'plain' },
-      { id: 'mini-skirt', name: 'A-line mini skirt',     styles: ['kawaii','parisienne','avantgarde'],                   warmth: 1, colors:['black','plum','ivory'], pattern:'plain' },
-      { id: 'wrap-skirt', name: 'Linen wrap skirt',      styles: ['minimalist','parisienne'],                            warmth: 1, colors:['ecru','olive','stone'], pattern:'plain' },
-      { id: 'dot-skirt', name: 'Polka-dot midi skirt',   styles: ['parisienne','kawaii'],                                warmth: 1, colors:['navy','black','cream'], pattern:'dot' },
-      { id: 'print-trouser','name':'Printed wide trouser',styles:['avantgarde','parisienne'],                            warmth: 2, colors:['navy','rust','emerald'], pattern:'geo' },
-      { id: 'cargo', name: 'Utility cargo',              styles: ['utility','avantgarde'],                               warmth: 2, colors:['olive','stone','black'], pattern:'plain' },
-      { id: 'tailored-short','name':'Tailored long short',styles:['minimalist','parisienne'],                            warmth: 1, colors:['ecru','black'], pattern:'plain' },
-    ],
-    dress: [
-      { id: 'wrap-dress', name: 'Jersey wrap dress',     styles: ['parisienne','minimalist'],                            warmth: 1, colors:['black','navy','wine'], pattern:'plain' },
-      { id: 'shirt-dress', name: 'Cotton shirt dress',   styles: ['minimalist','parisienne','utility'],                  warmth: 2, colors:['white','khaki','sky'], pattern:'plain' },
-      { id: 'slip-dress', name: 'Silk slip dress',       styles: ['parisienne','avantgarde','minimalist'],               warmth: 1, colors:['champagne','black','blush'], pattern:'plain' },
-      { id: 'floral-mini', name: 'Floral mini dress',    styles: ['kawaii','parisienne'],                                warmth: 1, colors:['rose','sky','cream'], pattern:'floral' },
-      { id: 'floral-midi', name: 'Floral midi dress',    styles: ['parisienne','kawaii','minimalist'],                   warmth: 1, colors:['navy','ivory','blush'], pattern:'floral' },
-      { id: 'maxi-dress', name: 'Tiered maxi dress',     styles: ['parisienne','avantgarde'],                            warmth: 1, colors:['terracotta','ivory','olive'], pattern:'plain' },
-      { id: 'knit-dress', name: 'Rib knit midi dress',   styles: ['minimalist','parisienne'],                            warmth: 3, colors:['camel','charcoal','cream'], pattern:'plain' },
-      { id: 'stripe-dress','name':'Stripe shirt dress',  styles: ['parisienne','kawaii','minimalist'],                   warmth: 2, colors:['navy','sky','cream'], pattern:'stripe' },
-    ],
-    shoes: [
-      { id: 'loafer', name: 'Leather loafer',            styles: ['minimalist','parisienne','utility'],                  warmth: 2 },
-      { id: 'derby', name: 'Derby shoe',                 styles: ['minimalist','avantgarde','utility'],                  warmth: 2 },
-      { id: 'sneaker', name: 'Low leather sneaker',      styles: ['minimalist','kawaii','utility'],                      warmth: 2 },
-      { id: 'mary', name: 'Mary Jane flat',              styles: ['kawaii','parisienne'],                                warmth: 1 },
-      { id: 'boot', name: 'Ankle leather boot',          styles: ['minimalist','avantgarde','parisienne'],               warmth: 3 },
-      { id: 'chelsea', name: 'Rubber Chelsea boot',      styles: ['utility','avantgarde'],                               warmth: 3 },
-    ],
-    accessory: [
-      { id: 'scarf-silk', name: 'Silk neck scarf',       styles: ['parisienne','minimalist'],                            warmth: 1 },
-      { id: 'scarf-wool', name: 'Oversized wool scarf',  styles: ['parisienne','minimalist','avantgarde'],               warmth: 3 },
-      { id: 'beret', name: 'Wool beret',                 styles: ['parisienne'],                                         warmth: 2 },
-      { id: 'cap', name: 'Wool watch cap',               styles: ['utility','avantgarde'],                               warmth: 2 },
-      { id: 'tote', name: 'Structured leather tote',     styles: ['minimalist','parisienne','utility'] },
-      { id: 'umbrella', name: 'Slim travel umbrella',    styles: ['minimalist','utility','parisienne'] },
-      { id: 'sunnies', name: 'Rectangular sunglasses',   styles: ['minimalist','avantgarde','parisienne'] },
-    ],
+  /* ---- Archetypes: garment shapes per layer ---- */
+  const ARCHETYPES = [
+    // base
+    { id:'tee',       layer:'base',  label:'tee',           baseWarmth:1, formality:0.2, compatFabrics:['silk','cotton','linen','jersey','merino'], compatCuts:['fitted','relaxed','oversized','cropped','boxy'] },
+    { id:'tank',      layer:'base',  label:'tank',          baseWarmth:0, formality:0.1, compatFabrics:['silk','cotton','linen','jersey','merino'], compatCuts:['fitted','relaxed','cropped'] },
+    { id:'blouse',    layer:'base',  label:'blouse',        baseWarmth:1, formality:0.6, compatFabrics:['silk','cotton','chiffon','satin','poplin'], compatCuts:['fitted','relaxed','draped','tailored'] },
+    { id:'cami',      layer:'base',  label:'cami',          baseWarmth:0, formality:0.3, compatFabrics:['silk','satin','jersey'], compatCuts:['fitted','relaxed'] },
+    { id:'henley',    layer:'base',  label:'henley',        baseWarmth:2, formality:0.3, compatFabrics:['cotton','jersey','merino','wool'], compatCuts:['fitted','relaxed'] },
+    { id:'polo',      layer:'base',  label:'polo',          baseWarmth:1, formality:0.4, compatFabrics:['cotton','jersey','merino'], compatCuts:['fitted','relaxed','slim'] },
+    { id:'bodysuit',  layer:'base',  label:'bodysuit',      baseWarmth:1, formality:0.3, compatFabrics:['jersey','cotton','silk'], compatCuts:['fitted','slim'] },
+    { id:'crop-top',  layer:'base',  label:'crop top',      baseWarmth:0, formality:0.1, compatFabrics:['cotton','jersey','linen'], compatCuts:['fitted','relaxed','cropped','boxy'] },
+    { id:'long-sleeve',layer:'base', label:'long sleeve',   baseWarmth:2, formality:0.3, compatFabrics:['cotton','jersey','merino','silk','wool'], compatCuts:['fitted','relaxed','slim'] },
+    { id:'turtleneck-base',layer:'base',label:'turtleneck', baseWarmth:3, formality:0.5, compatFabrics:['merino','wool','cashmere','jersey','cotton'], compatCuts:['fitted','slim'] },
+    // mid
+    { id:'button-shirt',layer:'mid', label:'button-down',   baseWarmth:2, formality:0.6, compatFabrics:['cotton','poplin','linen','denim','flannel'], compatCuts:['fitted','relaxed','tailored','oversized'] },
+    { id:'knit-sweater',layer:'mid', label:'knit',          baseWarmth:3, formality:0.4, compatFabrics:['wool','cashmere','merino','cotton'], compatCuts:['fitted','relaxed','oversized','boxy'] },
+    { id:'cardigan',  layer:'mid',   label:'cardigan',      baseWarmth:3, formality:0.4, compatFabrics:['wool','cashmere','merino','cotton'], compatCuts:['relaxed','oversized','boxy','cropped'] },
+    { id:'overshirt', layer:'mid',   label:'overshirt',     baseWarmth:2, formality:0.3, compatFabrics:['denim','cotton','flannel','corduroy','wool'], compatCuts:['relaxed','oversized','boxy'] },
+    { id:'sweatshirt',layer:'mid',   label:'sweatshirt',    baseWarmth:2, formality:0.1, compatFabrics:['cotton','fleece','jersey'], compatCuts:['relaxed','oversized','boxy','cropped'] },
+    { id:'vest',      layer:'mid',   label:'vest',          baseWarmth:2, formality:0.5, compatFabrics:['wool','cotton','tweed','denim'], compatCuts:['fitted','tailored','relaxed'] },
+    { id:'turtleneck',layer:'mid',   label:'turtleneck',    baseWarmth:3, formality:0.5, compatFabrics:['wool','cashmere','merino'], compatCuts:['fitted','slim','relaxed'] },
+    { id:'hoodie',    layer:'mid',   label:'hoodie',        baseWarmth:2, formality:0.0, compatFabrics:['cotton','fleece','jersey'], compatCuts:['relaxed','oversized','boxy'] },
+    { id:'pullover',  layer:'mid',   label:'pullover',      baseWarmth:3, formality:0.4, compatFabrics:['wool','cashmere','merino','cotton'], compatCuts:['fitted','relaxed','oversized'] },
+    // outer
+    { id:'trench',    layer:'outer', label:'trench coat',   baseWarmth:3, formality:0.7, compatFabrics:['cotton','nylon','wool'], compatCuts:['tailored','relaxed'] },
+    { id:'wool-coat', layer:'outer', label:'wool coat',     baseWarmth:5, formality:0.8, compatFabrics:['wool','cashmere','tweed'], compatCuts:['tailored','oversized','structured'] },
+    { id:'puffer',    layer:'outer', label:'puffer',        baseWarmth:5, formality:0.2, compatFabrics:['nylon','cotton','fleece'], compatCuts:['cropped','oversized','relaxed'] },
+    { id:'leather-jacket',layer:'outer',label:'leather jacket',baseWarmth:4,formality:0.5,compatFabrics:['leather'], compatCuts:['fitted','relaxed'] },
+    { id:'blazer',    layer:'outer', label:'blazer',        baseWarmth:2, formality:0.8, compatFabrics:['wool','cotton','linen','tweed','velvet','corduroy'], compatCuts:['tailored','relaxed','oversized','structured'] },
+    { id:'cape',      layer:'outer', label:'cape',          baseWarmth:4, formality:0.6, compatFabrics:['wool','cashmere','tweed'], compatCuts:['draped','oversized'] },
+    { id:'rain-shell',layer:'outer', label:'rain shell',    baseWarmth:2, formality:0.1, compatFabrics:['nylon','gore-tex'], compatCuts:['relaxed','fitted'] },
+    { id:'bomber',    layer:'outer', label:'bomber',        baseWarmth:3, formality:0.2, compatFabrics:['nylon','leather','cotton','satin'], compatCuts:['fitted','relaxed','cropped'] },
+    { id:'duster',    layer:'outer', label:'duster',        baseWarmth:2, formality:0.5, compatFabrics:['linen','cotton','silk'], compatCuts:['relaxed','draped','oversized'] },
+    { id:'parka',     layer:'outer', label:'parka',         baseWarmth:5, formality:0.1, compatFabrics:['nylon','gore-tex','cotton'], compatCuts:['relaxed','oversized'] },
+    { id:'shacket',   layer:'outer', label:'shacket',       baseWarmth:3, formality:0.3, compatFabrics:['wool','flannel','corduroy','denim','cotton'], compatCuts:['relaxed','oversized','boxy'] },
+    // bottom
+    { id:'trouser',   layer:'bottom',label:'trouser',       baseWarmth:2, formality:0.6, compatFabrics:['wool','cotton','linen','corduroy','tweed'], compatCuts:['tailored','wide','slim','relaxed'] },
+    { id:'jean',      layer:'bottom',label:'jean',          baseWarmth:2, formality:0.3, compatFabrics:['denim'], compatCuts:['slim','wide','relaxed','fitted'] },
+    { id:'midi-skirt',layer:'bottom',label:'midi skirt',    baseWarmth:1, formality:0.5, compatFabrics:['silk','wool','cotton','satin','linen','velvet'], compatCuts:['a-line','tailored','draped','relaxed'] },
+    { id:'mini-skirt',layer:'bottom',label:'mini skirt',    baseWarmth:0, formality:0.3, compatFabrics:['cotton','denim','wool','leather','corduroy'], compatCuts:['a-line','fitted','relaxed'] },
+    { id:'maxi-skirt',layer:'bottom',label:'maxi skirt',    baseWarmth:1, formality:0.4, compatFabrics:['silk','linen','cotton','chiffon','jersey'], compatCuts:['a-line','draped','relaxed'] },
+    { id:'short',     layer:'bottom',label:'short',         baseWarmth:0, formality:0.3, compatFabrics:['cotton','linen','denim'], compatCuts:['tailored','relaxed','slim'] },
+    { id:'culottes',  layer:'bottom',label:'culottes',      baseWarmth:1, formality:0.5, compatFabrics:['wool','cotton','linen','denim'], compatCuts:['wide','tailored','relaxed'] },
+    { id:'cargo-pant',layer:'bottom',label:'cargo pant',    baseWarmth:2, formality:0.1, compatFabrics:['cotton','nylon','denim'], compatCuts:['relaxed','wide','oversized'] },
+    { id:'wide-leg',  layer:'bottom',label:'wide-leg pant', baseWarmth:2, formality:0.5, compatFabrics:['wool','linen','cotton','silk','denim'], compatCuts:['wide','tailored','draped'] },
+    // dress
+    { id:'wrap-dress',  layer:'dress',label:'wrap dress',   baseWarmth:1, formality:0.6, compatFabrics:['jersey','silk','cotton','linen'], compatCuts:['fitted','relaxed','draped'] },
+    { id:'shirt-dress', layer:'dress',label:'shirt dress',  baseWarmth:2, formality:0.5, compatFabrics:['cotton','linen','poplin','denim'], compatCuts:['relaxed','tailored','oversized'] },
+    { id:'slip-dress',  layer:'dress',label:'slip dress',   baseWarmth:0, formality:0.5, compatFabrics:['silk','satin','jersey'], compatCuts:['fitted','relaxed','draped'] },
+    { id:'mini-dress',  layer:'dress',label:'mini dress',   baseWarmth:1, formality:0.3, compatFabrics:['cotton','jersey','linen','velvet','corduroy'], compatCuts:['fitted','a-line','relaxed'] },
+    { id:'midi-dress',  layer:'dress',label:'midi dress',   baseWarmth:1, formality:0.5, compatFabrics:['silk','cotton','jersey','wool','linen','chiffon'], compatCuts:['fitted','a-line','relaxed','draped'] },
+    { id:'maxi-dress',  layer:'dress',label:'maxi dress',   baseWarmth:1, formality:0.4, compatFabrics:['silk','cotton','linen','chiffon','jersey'], compatCuts:['relaxed','a-line','draped'] },
+    { id:'knit-dress',  layer:'dress',label:'knit dress',   baseWarmth:3, formality:0.5, compatFabrics:['wool','cashmere','merino','jersey'], compatCuts:['fitted','relaxed','slim'] },
+    { id:'shift-dress', layer:'dress',label:'shift dress',  baseWarmth:1, formality:0.6, compatFabrics:['cotton','wool','linen','tweed'], compatCuts:['structured','tailored','relaxed'] },
+    // shoes
+    { id:'loafer',      layer:'shoes',label:'loafer',       baseWarmth:2, formality:0.7, compatFabrics:['leather','suede'], compatCuts:[] },
+    { id:'derby',       layer:'shoes',label:'derby',        baseWarmth:2, formality:0.7, compatFabrics:['leather','suede'], compatCuts:[] },
+    { id:'sneaker',     layer:'shoes',label:'sneaker',      baseWarmth:2, formality:0.1, compatFabrics:['leather','canvas','nylon'], compatCuts:[] },
+    { id:'mary-jane',   layer:'shoes',label:'Mary Jane',    baseWarmth:1, formality:0.5, compatFabrics:['leather','velvet','satin'], compatCuts:[] },
+    { id:'ankle-boot',  layer:'shoes',label:'ankle boot',   baseWarmth:3, formality:0.5, compatFabrics:['leather','suede'], compatCuts:[] },
+    { id:'chelsea-boot',layer:'shoes',label:'Chelsea boot', baseWarmth:3, formality:0.5, compatFabrics:['leather','suede','rubber'], compatCuts:[] },
+    { id:'mule',        layer:'shoes',label:'mule',         baseWarmth:1, formality:0.4, compatFabrics:['leather','suede','satin'], compatCuts:[] },
+    { id:'sandal',      layer:'shoes',label:'sandal',       baseWarmth:0, formality:0.2, compatFabrics:['leather'], compatCuts:[] },
+    { id:'platform',    layer:'shoes',label:'platform',     baseWarmth:2, formality:0.3, compatFabrics:['leather','suede','canvas'], compatCuts:[] },
+    { id:'ballet-flat', layer:'shoes',label:'ballet flat',  baseWarmth:1, formality:0.5, compatFabrics:['leather','satin','suede'], compatCuts:[] },
+    // accessory
+    { id:'silk-scarf',  layer:'accessory',label:'silk scarf',   baseWarmth:1, formality:0.6, compatFabrics:['silk'], compatCuts:[] },
+    { id:'wool-scarf',  layer:'accessory',label:'wool scarf',   baseWarmth:3, formality:0.4, compatFabrics:['wool','cashmere'], compatCuts:[] },
+    { id:'beret',       layer:'accessory',label:'beret',        baseWarmth:2, formality:0.5, compatFabrics:['wool','felt'], compatCuts:[] },
+    { id:'beanie',      layer:'accessory',label:'beanie',       baseWarmth:2, formality:0.1, compatFabrics:['wool','cotton'], compatCuts:[] },
+    { id:'tote',        layer:'accessory',label:'leather tote', baseWarmth:0, formality:0.5, compatFabrics:['leather','canvas'], compatCuts:[] },
+    { id:'crossbody',   layer:'accessory',label:'crossbody bag',baseWarmth:0, formality:0.4, compatFabrics:['leather','nylon','canvas'], compatCuts:[] },
+    { id:'umbrella',    layer:'accessory',label:'travel umbrella',baseWarmth:0,formality:0.3,compatFabrics:[], compatCuts:[] },
+    { id:'sunglasses',  layer:'accessory',label:'sunglasses',   baseWarmth:0, formality:0.4, compatFabrics:[], compatCuts:[] },
+    { id:'belt',        layer:'accessory',label:'belt',         baseWarmth:0, formality:0.5, compatFabrics:['leather','canvas'], compatCuts:[] },
+  ];
+
+  /* ---- Fabrics ---- */
+  const FABRICS = {
+    silk:      { warmth:1, weight:'light',  formality:0.7, breathable:true,  drape:'fluid' },
+    cotton:    { warmth:1, weight:'medium', formality:0.3, breathable:true,  drape:'crisp' },
+    linen:     { warmth:0, weight:'light',  formality:0.4, breathable:true,  drape:'crisp' },
+    wool:      { warmth:3, weight:'medium', formality:0.6, breathable:false, drape:'structured' },
+    cashmere:  { warmth:3, weight:'light',  formality:0.8, breathable:true,  drape:'fluid' },
+    merino:    { warmth:3, weight:'light',  formality:0.5, breathable:true,  drape:'fluid' },
+    denim:     { warmth:2, weight:'heavy',  formality:0.2, breathable:false, drape:'structured' },
+    leather:   { warmth:3, weight:'heavy',  formality:0.5, breathable:false, drape:'structured' },
+    jersey:    { warmth:1, weight:'light',  formality:0.2, breathable:true,  drape:'fluid' },
+    tweed:     { warmth:3, weight:'heavy',  formality:0.7, breathable:false, drape:'structured' },
+    chiffon:   { warmth:0, weight:'light',  formality:0.6, breathable:true,  drape:'fluid' },
+    velvet:    { warmth:2, weight:'medium', formality:0.7, breathable:false, drape:'fluid' },
+    corduroy:  { warmth:2, weight:'medium', formality:0.4, breathable:false, drape:'structured' },
+    satin:     { warmth:1, weight:'light',  formality:0.7, breathable:false, drape:'fluid' },
+    fleece:    { warmth:3, weight:'medium', formality:0.0, breathable:true,  drape:'structured' },
+    'gore-tex':{ warmth:2, weight:'medium', formality:0.0, breathable:true,  drape:'structured' },
+    nylon:     { warmth:1, weight:'light',  formality:0.1, breathable:false, drape:'crisp' },
+    poplin:    { warmth:1, weight:'light',  formality:0.6, breathable:true,  drape:'crisp' },
+    suede:     { warmth:2, weight:'medium', formality:0.5, breathable:false, drape:'structured' },
+    flannel:   { warmth:3, weight:'medium', formality:0.3, breathable:true,  drape:'structured' },
+    canvas:    { warmth:1, weight:'heavy',  formality:0.1, breathable:true,  drape:'structured' },
+    rubber:    { warmth:2, weight:'heavy',  formality:0.0, breathable:false, drape:'structured' },
+    felt:      { warmth:2, weight:'medium', formality:0.4, breathable:false, drape:'structured' },
   };
 
-  const STYLE_PROFILES = ['minimalist','kawaii','parisienne','utility','avantgarde'];
+  /* ---- Cuts ---- */
+  const CUTS = {
+    fitted:    { formality:0.6, coverage:'standard' },
+    relaxed:   { formality:0.3, coverage:'standard' },
+    oversized: { formality:0.2, coverage:'generous' },
+    'a-line':  { formality:0.5, coverage:'standard' },
+    slim:      { formality:0.5, coverage:'minimal' },
+    wide:      { formality:0.4, coverage:'generous' },
+    cropped:   { formality:0.2, coverage:'minimal' },
+    tailored:  { formality:0.8, coverage:'standard' },
+    draped:    { formality:0.5, coverage:'generous' },
+    structured:{ formality:0.7, coverage:'generous' },
+    boxy:      { formality:0.3, coverage:'generous' },
+  };
+
+  /* ---- Patterns ---- */
+  const PATTERNS = ['plain','stripe','check','dot','floral','geo','houndstooth','plaid','abstract','animal','paisley','colorblock'];
+
+  /* ---- Colors + Schemes ---- */
+  const COLORS = {
+    ivory:       { hex:'#FFFFF0', schemes:['neutrals','monochrome'] },
+    bone:        { hex:'#E3DAC9', schemes:['neutrals','monochrome'] },
+    ecru:        { hex:'#C2B280', schemes:['neutrals','earth'] },
+    cream:       { hex:'#FFFDD0', schemes:['neutrals','pastels'] },
+    camel:       { hex:'#C19A6B', schemes:['neutrals','earth'] },
+    charcoal:    { hex:'#36454F', schemes:['neutrals','monochrome'] },
+    black:       { hex:'#0A0A0A', schemes:['neutrals','monochrome','jewel','bold'] },
+    stone:       { hex:'#928E85', schemes:['neutrals','earth'] },
+    khaki:       { hex:'#C3B091', schemes:['neutrals','earth'] },
+    navy:        { hex:'#000080', schemes:['neutrals','jewel'] },
+    chocolate:   { hex:'#7B3F00', schemes:['earth'] },
+    olive:       { hex:'#556B2F', schemes:['earth'] },
+    rust:        { hex:'#B7410E', schemes:['earth','bold'] },
+    terracotta:  { hex:'#E2725B', schemes:['earth'] },
+    oxblood:     { hex:'#4A0000', schemes:['earth','jewel'] },
+    moss:        { hex:'#8A9A5B', schemes:['earth'] },
+    emerald:     { hex:'#50C878', schemes:['jewel','bold'] },
+    plum:        { hex:'#8E4585', schemes:['jewel'] },
+    mustard:     { hex:'#FFDB58', schemes:['jewel','bold'] },
+    grey:        { hex:'#808080', schemes:['monochrome'] },
+    silver:      { hex:'#C0C0C0', schemes:['monochrome'] },
+    white:       { hex:'#FAFAFA', schemes:['monochrome','pastels'] },
+    blush:       { hex:'#DE5D83', schemes:['pastels'] },
+    sky:         { hex:'#87CEEB', schemes:['pastels'] },
+    lavender:    { hex:'#B57EDC', schemes:['pastels'] },
+    butter:      { hex:'#FFFFE0', schemes:['pastels'] },
+    rose:        { hex:'#FF007F', schemes:['pastels','bold'] },
+    sage:        { hex:'#BCB88A', schemes:['pastels','earth'] },
+    indigo:      { hex:'#4B0082', schemes:['jewel','bold'] },
+    wine:        { hex:'#722F37', schemes:['jewel','earth'] },
+    cobalt:      { hex:'#0047AB', schemes:['bold','jewel'] },
+    scarlet:     { hex:'#FF2400', schemes:['bold'] },
+    tangerine:   { hex:'#FF9966', schemes:['bold'] },
+    fuchsia:     { hex:'#FF00FF', schemes:['bold'] },
+    champagne:   { hex:'#F7E7CE', schemes:['neutrals','pastels'] },
+  };
 
   const COLOR_SCHEMES = {
-    neutrals:  ['ivory','bone','ecru','cream','camel','charcoal','black','stone','khaki','navy'],
-    earth:     ['chocolate','olive','rust','terracotta','camel','ecru','oxblood','moss'],
-    jewel:     ['navy','emerald','oxblood','plum','mustard','ivory','black'],
-    monochrome:['black','charcoal','grey','silver','bone','ivory','white'],
+    neutrals:   Object.keys(COLORS).filter(c => COLORS[c].schemes.includes('neutrals')),
+    earth:      Object.keys(COLORS).filter(c => COLORS[c].schemes.includes('earth')),
+    jewel:      Object.keys(COLORS).filter(c => COLORS[c].schemes.includes('jewel')),
+    monochrome: Object.keys(COLORS).filter(c => COLORS[c].schemes.includes('monochrome')),
+    pastels:    Object.keys(COLORS).filter(c => COLORS[c].schemes.includes('pastels')),
+    bold:       Object.keys(COLORS).filter(c => COLORS[c].schemes.includes('bold')),
   };
 
   function inScheme(c, scheme) {
@@ -330,10 +478,50 @@
     return allowed.includes(c);
   }
 
-  // For a given daily avg temp + rain + style + mood + scheme, produce a 3-layer outfit.
-  // mood: 0 = full functional/comfort, 1 = full editorial/high-fashion
+  /* ---- 18 Style profiles with weighted preferences ---- */
+  const STYLE_DATA = {
+    minimalist:    { group:'classic', formalityBias:0.5, layeringBias:0.4, fabrics:['silk','cotton','wool','cashmere','jersey','linen'], cuts:['fitted','tailored','slim','relaxed'], patterns:['plain'], palette:['#1E1E1C','#E9E3D5'], descriptor:'clean lines, one hero piece, quiet palette', names:['The Quiet Hour','Unpunctuated','Paper and Graphite','Low Volume'] },
+    parisienne:    { group:'classic', formalityBias:0.6, layeringBias:0.5, fabrics:['silk','cashmere','wool','cotton','poplin','velvet'], cuts:['tailored','fitted','relaxed','draped'], patterns:['plain','stripe'], palette:['#1A120A','#E6D6BD'], descriptor:'effortless tailoring, one romantic texture, loafers over sneakers', names:['Rive Gauche','Sunday at Flore','The Boulevardière','After Service'] },
+    preppy:        { group:'classic', formalityBias:0.6, layeringBias:0.5, fabrics:['cotton','poplin','wool','cashmere','tweed','corduroy'], cuts:['tailored','fitted','slim'], patterns:['plain','stripe','check','plaid'], palette:['#132B1A','#D8E0CB'], descriptor:'crisp collars, heritage stripes, loafers without socks', names:['Ivy Standard','The Regatta','Quad Walk','Library Card'] },
+    'old-money':   { group:'classic', formalityBias:0.8, layeringBias:0.5, fabrics:['cashmere','silk','wool','tweed','linen','poplin'], cuts:['tailored','structured','fitted'], patterns:['plain','houndstooth','check'], palette:['#14120E','#E8E0CE'], descriptor:'inherited taste, quiet luxury, nothing shouts', names:['Heirloom Edit','The Estate','Afternoon Account','Boardroom Whisper'] },
+    scandi:        { group:'classic', formalityBias:0.4, layeringBias:0.5, fabrics:['wool','cotton','linen','merino','cashmere','jersey'], cuts:['relaxed','oversized','boxy','tailored'], patterns:['plain','geo'], palette:['#12131A','#E2E0DA'], descriptor:'hygge geometry, functional warmth, birch-white accents', names:['Fjord Hour','Nordic Quiet','Birch Standard','Harbour Grey'] },
+    kawaii:        { group:'expressive', formalityBias:0.3, layeringBias:0.5, fabrics:['cotton','jersey','fleece','velvet','satin'], cuts:['relaxed','oversized','boxy','a-line','cropped'], patterns:['plain','dot','floral','check'], palette:['#2A1C24','#F1D9DC'], descriptor:'soft silhouettes, layered sweetness, a sugar-toned accent', names:['Cloud Hours','Sugar Grid','Soft Power','Petal Sequence'] },
+    romantic:      { group:'expressive', formalityBias:0.5, layeringBias:0.4, fabrics:['silk','chiffon','linen','cotton','satin','velvet','lace'], cuts:['draped','fitted','a-line','relaxed'], patterns:['plain','floral','dot','paisley'], palette:['#1C1018','#E8D0D6'], descriptor:'draped femininity, garden prints, one gauzy layer', names:['Petal Archive','The Bower','Pressed Flower','Rose Study'] },
+    bohemian:      { group:'expressive', formalityBias:0.2, layeringBias:0.6, fabrics:['linen','cotton','silk','jersey','suede','leather'], cuts:['relaxed','oversized','draped','wide'], patterns:['floral','paisley','geo','abstract','plain'], palette:['#1A150E','#D9C8A6'], descriptor:'layered textures, global prints, lived-in warmth', names:['Caravan Hour','Desert Thread','The Wanderer','Souk Edit'] },
+    cottagecore:   { group:'expressive', formalityBias:0.3, layeringBias:0.5, fabrics:['cotton','linen','wool','jersey','flannel'], cuts:['relaxed','a-line','boxy','oversized'], patterns:['floral','check','plaid','plain','dot'], palette:['#181A12','#E4DED0'], descriptor:'meadow palette, hand-finished charm, softly gathered', names:['Hedgerow','The Orchard','Meadow Draft','Linen Morning'] },
+    maximalist:    { group:'expressive', formalityBias:0.4, layeringBias:0.6, fabrics:['silk','velvet','satin','cotton','wool','chiffon'], cuts:['oversized','draped','wide','structured'], patterns:['floral','abstract','animal','paisley','colorblock','geo'], palette:['#180A1C','#C89AD4'], descriptor:'more is more — colour-clash, texture-layer, print-on-print', names:['Full Volume','Excess Edit','The Flourish','Riot Hour'] },
+    avantgarde:    { group:'edge', formalityBias:0.5, layeringBias:0.6, fabrics:['wool','leather','jersey','cotton','nylon','silk'], cuts:['oversized','draped','structured','boxy'], patterns:['plain','abstract','geo','colorblock'], palette:['#0A0A0A','#7A726A'], descriptor:'architectural drape, asymmetry as subject, volume over body', names:['Silent Architecture','Second Draft','Reading Shadow','Obsidian Hour'] },
+    grunge:        { group:'edge', formalityBias:0.1, layeringBias:0.7, fabrics:['denim','flannel','cotton','leather','jersey','corduroy'], cuts:['oversized','relaxed','boxy','wide'], patterns:['plaid','plain','check','stripe'], palette:['#121010','#A09888'], descriptor:'faded layers, frayed edges, thrift-bin gold', names:['Static Channel','Worn Tape','Basement Set','The Frayed'] },
+    streetwear:    { group:'edge', formalityBias:0.1, layeringBias:0.6, fabrics:['cotton','nylon','jersey','denim','fleece','leather'], cuts:['oversized','boxy','relaxed','cropped'], patterns:['plain','colorblock','abstract','stripe'], palette:['#0E0E0E','#B8B0A0'], descriptor:'logo discipline, box-fresh sneakers, technical fabric flex', names:['Drop Day','Concrete Grid','The Block','Hype Edit'] },
+    'dark-academia':{ group:'edge', formalityBias:0.6, layeringBias:0.6, fabrics:['wool','tweed','corduroy','cotton','cashmere','velvet'], cuts:['tailored','fitted','relaxed','structured'], patterns:['plain','plaid','houndstooth','check'], palette:['#100D08','#B8A88C'], descriptor:'library shadows, leather patches, autumn-permanent', names:['The Stacks','Lecture Hall','Marginal Note','Ink Hour'] },
+    'art-deco':    { group:'edge', formalityBias:0.7, layeringBias:0.4, fabrics:['silk','satin','velvet','wool','cashmere'], cuts:['tailored','fitted','structured','draped'], patterns:['geo','plain','abstract','stripe'], palette:['#0C0A10','#C8B890'], descriptor:'geometric glamour, metallic thread, evening-forward', names:['Gilded Hour','The Deco','Chrysler Draft','Jazz Standard'] },
+    utility:       { group:'functional', formalityBias:0.2, layeringBias:0.7, fabrics:['cotton','nylon','denim','canvas','gore-tex','flannel'], cuts:['relaxed','boxy','oversized','fitted'], patterns:['plain','check'], palette:['#16181A','#B9BCA8'], descriptor:'technical fabrics, exposed hardware, a working-dog posture', names:['Transit Piece','Working Chapter','Field Note','Commuter Draft'] },
+    athleisure:    { group:'functional', formalityBias:0.1, layeringBias:0.4, fabrics:['jersey','nylon','cotton','fleece','merino'], cuts:['fitted','slim','relaxed','cropped'], patterns:['plain','colorblock','stripe'], palette:['#101214','#C0C4BE'], descriptor:'studio to street — stretch fabrics, clean sneakers, one sharp layer', names:['Studio Run','Rest Day','Active Draft','The Cooldown'] },
+    coastal:       { group:'functional', formalityBias:0.3, layeringBias:0.3, fabrics:['linen','cotton','jersey','canvas','silk'], cuts:['relaxed','oversized','wide','a-line'], patterns:['plain','stripe','dot'], palette:['#0E1418','#C8D4D8'], descriptor:'salt-washed ease, bare ankles, a basket bag', names:['Tide Table','Shore Leave','Salt Hour','The Jetty'] },
+  };
+
+  const STYLE_PROFILES = Object.keys(STYLE_DATA);
+
+  const STYLE_GROUPS = [
+    { label: 'CLASSIC',     styles: ['minimalist','parisienne','preppy','old-money','scandi'] },
+    { label: 'EXPRESSIVE',  styles: ['kawaii','romantic','bohemian','cottagecore','maximalist'] },
+    { label: 'EDGE',        styles: ['avantgarde','grunge','streetwear','dark-academia','art-deco'] },
+    { label: 'FUNCTIONAL',  styles: ['utility','athleisure','coastal'] },
+  ];
+
+  /* ---- Backward-compat: flat WARDROBE for any code that reads it ---- */
+  const WARDROBE = { base: [], mid: [], outer: [], bottom: [], dress: [], shoes: [], accessory: [] };
+  ARCHETYPES.forEach(a => { if (WARDROBE[a.layer]) WARDROBE[a.layer].push(a); });
+
+  /* ------------------------------------------------------------------ */
+  /*  Generative outfit builder                                          */
+  /* ------------------------------------------------------------------ */
+
   function buildOutfit(opts) {
-    const { tempAvg, rain, style = 'minimalist', mood = 0.5, scheme = 'neutrals', variant = 0, context = 'sightseeing' } = opts;
+    const { tempAvg, rain, style = 'minimalist', mood = 0.5, scheme = 'neutrals', variant = 0, context = 'sightseeing', cityId = '' } = opts;
+    const prof = STYLE_DATA[style] || STYLE_DATA.minimalist;
+    const seed = hashSeed(`${cityId}|${style}|${variant}|${context}`);
+    const rand = seededRandom(seed);
 
     const warmthTarget =
       tempAvg >= 26 ? 1 :
@@ -344,93 +532,170 @@
 
     const editorial = mood > 0.55;
     const functional = mood < 0.45;
+    const formalityNeed = functional ? 0.2 : (editorial ? 0.7 : prof.formalityBias);
 
-    // Filter by style + pick a color inside scheme
-    const pool = (arr) => arr.filter(g => g.styles ? g.styles.includes(style) : true);
-    const pick = (arr, idx) => {
-      const filtered = pool(arr);
-      if (!filtered.length) return arr[idx % arr.length];
-      return filtered[idx % filtered.length];
-    };
-    const pickColor = (g) => {
-      if (!g || !g.colors) return null;
-      const found = g.colors.find(c => inScheme(c, scheme));
-      return found || g.colors[0];
-    };
+    // Weighted random pick from array with score function
+    function weightedPick(arr, scoreFn) {
+      if (!arr.length) return null;
+      const scores = arr.map(scoreFn);
+      const min = Math.min(...scores);
+      const shifted = scores.map(s => s - min + 0.1);
+      const total = shifted.reduce((a, b) => a + b, 0);
+      let r = rand() * total;
+      for (let i = 0; i < arr.length; i++) {
+        r -= shifted[i];
+        if (r <= 0) return arr[i];
+      }
+      return arr[arr.length - 1];
+    }
 
-    // Pick pieces — dress replaces base+bottom when warm & editorial
-    const useDress = warmthTarget <= 3 && !functional && (variant % 3 === 0) && pool(WARDROBE.dress).length > 0;
-    let dress = null;
-    let base = null, bottom = null;
+    function scoreArchetype(a) {
+      let s = 1;
+      // Formality proximity
+      s += 1 - Math.abs(a.formality - formalityNeed);
+      return s;
+    }
+
+    function scoreFabric(fabId, archetype) {
+      const f = FABRICS[fabId];
+      if (!f) return 0.1;
+      let s = 1;
+      // Style preference
+      if (prof.fabrics.includes(fabId)) s += 2;
+      // Warmth proximity to target
+      const warmthNeed = warmthTarget / 3;
+      s += 1 - Math.abs(f.warmth - warmthNeed) * 0.3;
+      // Breathable bonus for hot weather
+      if (tempAvg > 24 && f.breathable) s += 1;
+      // Formality fit
+      s += 1 - Math.abs(f.formality - formalityNeed) * 0.5;
+      return Math.max(0.1, s);
+    }
+
+    function scoreCut(cutId) {
+      const c = CUTS[cutId];
+      if (!c) return 0.1;
+      let s = 1;
+      if (prof.cuts.includes(cutId)) s += 2;
+      s += 1 - Math.abs(c.formality - formalityNeed) * 0.5;
+      return Math.max(0.1, s);
+    }
+
+    function scorePattern(pat) {
+      let s = 1;
+      if (prof.patterns.includes(pat)) s += 3;
+      if (pat === 'plain') s += 0.5; // slight baseline for plain
+      return s;
+    }
+
+    function pickForLayer(layerName) {
+      const candidates = ARCHETYPES.filter(a => a.layer === layerName);
+      const arch = weightedPick(candidates, a => scoreArchetype(a));
+      if (!arch) return null;
+
+      // Pick fabric
+      const fabCandidates = arch.compatFabrics.filter(f => FABRICS[f]);
+      const fabric = fabCandidates.length ? weightedPick(fabCandidates, f => scoreFabric(f, arch)) : null;
+
+      // Pick cut
+      const cutCandidates = arch.compatCuts.filter(c => CUTS[c]);
+      const cut = cutCandidates.length ? weightedPick(cutCandidates, c => scoreCut(c)) : null;
+
+      // Pick pattern
+      const pattern = weightedPick(PATTERNS, p => scorePattern(p));
+
+      // Pick color from scheme
+      const schemeColors = COLOR_SCHEMES[scheme] || COLOR_SCHEMES.neutrals;
+      const color = schemeColors.length ? schemeColors[Math.floor(rand() * schemeColors.length)] : null;
+
+      // Compose name: "Tailored wool trouser"
+      const nameParts = [];
+      if (cut) nameParts.push(cut.charAt(0).toUpperCase() + cut.slice(1));
+      if (fabric) nameParts.push(fabric);
+      nameParts.push(arch.label);
+      const name = nameParts.join(' ');
+
+      const totalWarmth = arch.baseWarmth + (fabric && FABRICS[fabric] ? FABRICS[fabric].warmth : 0);
+
+      return {
+        id: arch.id,
+        archetype: arch.id,
+        name,
+        fabric: fabric || 'cotton',
+        cut: cut || 'relaxed',
+        pattern: pattern || 'plain',
+        color,
+        warmth: totalWarmth,
+        formality: arch.formality,
+      };
+    }
+
+    // Decide layers
+    const useDress = warmthTarget <= 3 && !functional && (variant % 3 === 0);
+    let dress = null, base = null, bottom = null, mid = null, outer = null;
 
     if (useDress) {
-      dress = pick(WARDROBE.dress, variant);
+      dress = pickForLayer('dress');
     } else {
-      base = pick(WARDROBE.base, variant);
-      bottom = pick(WARDROBE.bottom, variant);
+      base = pickForLayer('base');
+      bottom = pickForLayer('bottom');
     }
 
-    let mid = null;
-    if (warmthTarget >= 3) mid = pick(WARDROBE.mid, variant + 1);
-    let outer = null;
-    if (warmthTarget >= 5 || rain > 0.4) outer = pick(WARDROBE.outer, variant + 2);
-    let shoe = pick(WARDROBE.shoes, variant + (context === 'walking' ? 2 : 0));
-    if (context === 'walking' && shoe.id !== 'sneaker' && shoe.id !== 'chelsea' && shoe.id !== 'boot') {
-      shoe = WARDROBE.shoes.find(s => s.id === 'sneaker') || shoe;
+    if (warmthTarget >= 3) mid = pickForLayer('mid');
+    if (warmthTarget >= 5 || rain > 0.4) outer = pickForLayer('outer');
+
+    // Shoes — context-aware override
+    let shoe = pickForLayer('shoes');
+    if (shoe && context === 'walking' && !['sneaker','ankle-boot','chelsea-boot'].includes(shoe.archetype)) {
+      const walkShoes = ARCHETYPES.filter(a => a.layer === 'shoes' && ['sneaker','ankle-boot','chelsea-boot'].includes(a.id));
+      if (walkShoes.length) {
+        const arch = walkShoes[Math.floor(rand() * walkShoes.length)];
+        const fb = arch.compatFabrics.filter(f => FABRICS[f]);
+        shoe = { id: arch.id, archetype: arch.id, name: (fb[0] ? fb[0].charAt(0).toUpperCase() + fb[0].slice(1) + ' ' : '') + arch.label, fabric: fb[0] || 'leather', cut: '', pattern: 'plain', color: null, warmth: arch.baseWarmth, formality: arch.formality };
+      }
     }
-    if (context === 'office' && editorial) {
-      shoe = WARDROBE.shoes.find(s => s.id === 'loafer') || shoe;
+    if (shoe && context === 'office' && editorial) {
+      const loafer = ARCHETYPES.find(a => a.id === 'loafer');
+      if (loafer) shoe = { id: 'loafer', archetype: 'loafer', name: 'Leather loafer', fabric: 'leather', cut: '', pattern: 'plain', color: null, warmth: 2, formality: 0.7 };
     }
+
     // Accessories
-    const accessories = [];
-    if (warmthTarget >= 6) accessories.push(WARDROBE.accessory.find(a => a.id === 'scarf-wool'));
-    else if (editorial) accessories.push(WARDROBE.accessory.find(a => a.id === 'scarf-silk'));
-    if (style === 'parisienne' && warmthTarget >= 4) accessories.push(WARDROBE.accessory.find(a => a.id === 'beret'));
-    if (style === 'utility' && warmthTarget >= 6) accessories.push(WARDROBE.accessory.find(a => a.id === 'cap'));
-    if (rain > 0.4) accessories.push(WARDROBE.accessory.find(a => a.id === 'umbrella'));
-    if (tempAvg >= 18) accessories.push(WARDROBE.accessory.find(a => a.id === 'sunnies'));
-    if (context === 'office' || editorial) accessories.push(WARDROBE.accessory.find(a => a.id === 'tote'));
+    const accNames = [];
+    if (warmthTarget >= 6) accNames.push('Wool scarf');
+    else if (editorial) accNames.push('Silk scarf');
+    if (['parisienne','old-money','dark-academia'].includes(style) && warmthTarget >= 4) accNames.push('Beret');
+    if (['utility','grunge','streetwear'].includes(style) && warmthTarget >= 6) accNames.push('Beanie');
+    if (rain > 0.4) accNames.push('Travel umbrella');
+    if (tempAvg >= 18) accNames.push('Sunglasses');
+    if (context === 'office' || editorial) accNames.push('Leather tote');
+    if (['bohemian','cottagecore','coastal'].includes(style)) accNames.push('Crossbody bag');
 
+    // Build layers array
     const layers = [];
     if (dress) {
-      layers.push({ layer: 'Dress', item: dress, color: pickColor(dress), pattern: dress.pattern || 'plain' });
+      layers.push({ layer: 'Dress', item: dress, color: dress.color, pattern: dress.pattern });
     } else {
-      layers.push({ layer: 'Base',  item: base,   color: pickColor(base),   pattern: base ? base.pattern || 'plain' : 'plain' });
+      layers.push({ layer: 'Base', item: base, color: base ? base.color : null, pattern: base ? base.pattern : 'plain' });
     }
-    if (mid)   layers.push({ layer: 'Mid',   item: mid,    color: pickColor(mid),    pattern: mid.pattern || 'plain' });
-    if (outer) layers.push({ layer: 'Outer', item: outer,  color: pickColor(outer),  pattern: outer.pattern || 'plain' });
+    if (mid) layers.push({ layer: 'Mid', item: mid, color: mid.color, pattern: mid.pattern });
+    if (outer) layers.push({ layer: 'Outer', item: outer, color: outer.color, pattern: outer.pattern });
     if (!dress) {
-      layers.push({ layer: 'Bottom',item: bottom, color: pickColor(bottom), pattern: bottom ? bottom.pattern || 'plain' : 'plain' });
+      layers.push({ layer: 'Bottom', item: bottom, color: bottom ? bottom.color : null, pattern: bottom ? bottom.pattern : 'plain' });
     }
-    layers.push({ layer: 'Shoes', item: shoe,   color: null });
+    layers.push({ layer: 'Shoes', item: shoe, color: shoe ? shoe.color : null });
 
-    const accText = accessories.filter(Boolean).map(a => a.name);
-
-    // Palette: for the duotone placeholder
-    const paletteByStyle = {
-      minimalist:  ['#1E1E1C','#E9E3D5'],
-      parisienne:  ['#1A120A','#E6D6BD'],
-      kawaii:      ['#2A1C24','#F1D9DC'],
-      utility:     ['#16181A','#B9BCA8'],
-      avantgarde:  ['#0A0A0A','#7A726A'],
-    };
-    // Nudge palette by scheme
+    // Palette
     const schemePalette = {
       earth:      ['#2B1A0F','#C08057'],
       jewel:      ['#0F1C2B','#6E1F2F'],
       monochrome: ['#0B0B0B','#C4BFB4'],
-      neutrals:   paletteByStyle[style] || paletteByStyle.minimalist,
+      pastels:    ['#1A1820','#E8D8E0'],
+      bold:       ['#180808','#D04040'],
+      neutrals:   prof.palette,
     };
-    const palette = schemePalette[scheme] || paletteByStyle[style];
+    const palette = schemePalette[scheme] || prof.palette;
 
-    // Hover "Stylist Note"
-    const descriptors = {
-      minimalist: 'clean lines, one hero piece, quiet palette',
-      parisienne: 'effortless tailoring, one romantic texture, loafers over sneakers',
-      kawaii: 'soft silhouettes, layered sweetness, a sugar-toned accent',
-      utility: 'technical fabrics, exposed hardware, a working-dog posture',
-      avantgarde: 'architectural drape, asymmetry as subject, volume over body',
-    };
+    // Stylist note
     const contextNote = {
       office: 'sharpens for meetings without going corporate',
       walking: 'built for 20,000 steps — nothing pinches, nothing slips',
@@ -445,13 +710,13 @@
     const colorNote = heroColor
       ? `${heroColor.color.charAt(0).toUpperCase() + heroColor.color.slice(1)} on ${palette[1]} reads as a deliberate choice rather than an accident.`
       : 'A monochrome edit — depth comes from texture, not color.';
-    const stylistNote = `${descriptors[style] || ''}. ${weatherNote}. ${contextNote}. ${colorNote}`;
+    const stylistNote = `${prof.descriptor}. ${weatherNote}. ${contextNote}. ${colorNote}`;
 
     const name = outfitName({ style, mood, context, tempAvg, variant });
 
     return {
       name, style, context, mood, scheme,
-      layers, accessories: accText,
+      layers, accessories: accNames,
       palette, stylistNote,
       warmthTarget,
     };
@@ -459,14 +724,8 @@
 
   function outfitName({ style, mood, context, tempAvg, variant }) {
     const editorial = mood > 0.55;
-    const titles = {
-      minimalist: ['The Quiet Hour','Unpunctuated','Paper and Graphite','Low Volume'],
-      parisienne: ['Rive Gauche','Sunday at Flore','The Boulevardière','After Service'],
-      kawaii:     ['Cloud Hours','Sugar Grid','Soft Power','Petal Sequence'],
-      utility:    ['Transit Piece','Working Chapter','Field Note','Commuter Draft'],
-      avantgarde: ['Silent Architecture','Second Draft','Reading Shadow','Obsidian Hour'],
-    };
-    const pool = titles[style] || titles.minimalist;
+    const prof = STYLE_DATA[style] || STYLE_DATA.minimalist;
+    const pool = prof.names || ['The Edit','Look Two','Draft Three','Variant Four'];
     const base = pool[variant % pool.length];
     if (editorial && context === 'office') return `${base} — Office`;
     if (context === 'walking') return `${base} — on Foot`;
@@ -490,6 +749,7 @@
       scheme: controls.scheme,
       variant: i,
       context: contexts[i % contexts.length],
+      cityId: stop.cityId,
     }));
     const etiquette = ETIQUETTE[city.countryCode] || [];
     return { stop, city, summary, outfits, etiquette };
@@ -506,14 +766,13 @@
   function etiquetteFlagsForOutfit(outfit, etiquetteList) {
     const flags = [];
     const hasShoulderCoverage = outfit.layers.some(l => ['Mid','Outer'].includes(l.layer));
-    const hasLowNeckline = outfit.layers.some(l => l.item && (l.item.id === 'lace-cami'));
-    const hasPresentableSocks = true; // we always assume socks; show as reminder
+    const hasLowNeckline = outfit.layers.some(l => l.item && ['cami','slip-dress'].includes(l.item.archetype));
     etiquetteList.forEach(e => {
       if (e.id.endsWith('-shoulders') && !hasShoulderCoverage) {
         flags.push({ ...e, status: 'attention', reason: 'This outfit reads shoulders-bare. Add a mid or outer layer for sacred sites.' });
       }
       if (e.id === 'kr-decolletage' && hasLowNeckline) {
-        flags.push({ ...e, status: 'attention', reason: 'Silk cami sits low — consider a scarf or a crew underneath.' });
+        flags.push({ ...e, status: 'attention', reason: 'Low neckline — consider a scarf or a crew underneath.' });
       }
       if (e.id === 'jp-socks') {
         flags.push({ ...e, status: 'reminder', reason: 'Shoes come off often. Make sure the pair you pack is the pair you\u2019d show.' });
@@ -527,13 +786,13 @@
   /* ------------------------------------------------------------------ */
 
   function packingList(trip) {
-    const items = new Map(); // id -> { name, count, categories }
+    const items = new Map();
     trip.forEach(stop => {
       stop.outfits.forEach(o => {
         o.layers.forEach(l => {
           if (!l.item) return;
-          const key = l.item.id;
-          const prev = items.get(key) || { id: key, name: l.item.name, cities: new Set(), layer: l.layer };
+          const key = l.item.name;
+          const prev = items.get(key) || { id: l.item.archetype || l.item.id, name: l.item.name, cities: new Set(), layer: l.layer };
           prev.cities.add(stop.city.name);
           items.set(key, prev);
         });
@@ -628,8 +887,8 @@
 
   /* ------------------------------------------------------------------ */
   window.SC = {
-    CITIES, ETIQUETTE, WARDROBE, STYLE_PROFILES, COLOR_SCHEMES,
-    forecast, summarizeTrip,
+    CITIES, ETIQUETTE, WARDROBE, STYLE_PROFILES, STYLE_GROUPS, STYLE_DATA, COLOR_SCHEMES, COLORS, ARCHETYPES, FABRICS, CUTS, PATTERNS,
+    forecast, summarizeTrip, prefetchWeather,
     buildOutfit, planStop, planTrip,
     etiquetteFlagsForOutfit, packingList,
     projectLonLat, routeBounds,

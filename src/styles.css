@@ -347,6 +347,11 @@ body {
 .chip:hover { background: var(--bg-alt); }
 .chip.is-on { background: var(--fg); color: var(--bg); border-color: var(--fg); }
 
+/* Grouped style chips */
+.chip-groups { display: flex; flex-direction: column; gap: 10px; }
+.chip-group { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.chip-group-label { font-size: 10px; letter-spacing: 0.12em; color: var(--muted); margin-right: 4px; min-width: 72px; }
+
 /* ---------- Stop header ---------- */
 
 .stop-section { padding-top: clamp(48px, 6vw, 96px); }
@@ -394,18 +399,18 @@ body {
 .mb-grid {
   display: grid;
   grid-template-columns: 1.2fr 1fr;
-  grid-template-rows: 1.4fr 1fr;
+  grid-template-rows: 1.3fr 1fr 0.8fr;
   grid-template-areas:
     "hero top"
     "hero side"
-    "hero corner";
+    "corner foot";
   gap: 3px;
   width: 100%; height: 100%;
   position: absolute; inset: 0;
 }
 /* If only hero+one tile, let hero span full height */
 .mb-grid:has(.mb-hero):not(:has(.mb-corner)) {
-  grid-template-rows: 1.4fr 1fr;
+  grid-template-rows: 1.3fr 1fr;
   grid-template-areas:
     "hero top"
     "hero side";
@@ -420,6 +425,7 @@ body {
 .mb-top    { grid-area: top; }
 .mb-side   { grid-area: side; }
 .mb-corner { grid-area: corner; }
+.mb-foot   { grid-area: foot; }
 
 .mb-silhouette {
   position: absolute; inset: 8%; width: 84%; height: 84%;

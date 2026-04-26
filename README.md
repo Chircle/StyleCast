@@ -36,8 +36,8 @@ python -m http.server 8080
 | **JSX** | Babel Standalone 7 — in-browser transpilation |
 | **Styling** | Vanilla CSS — editorial typographic grid, dark mode |
 | **Maps** | Hand-crafted SVG world map with geographic zoom/pan |
-| **Illustrations** | ~40 inline SVG garment silhouettes with pattern overlays (stripe, check, dot, floral, geo) |
-| **Weather** | Open-Meteo Geocoding API (free, no key) + built-in climate normals |
+| **Illustrations** | ~60 inline SVG garment silhouettes with pattern overlays (stripe, check, dot, floral, geo, houndstooth, plaid, abstract, animal, paisley, colorblock) |
+| **Weather** | Open-Meteo Forecast API (live 16-day) + Geocoding API (city search) + built-in climate normals as fallback |
 | **Persistence** | localStorage for route, preferences, and dynamic cities |
 | **Hosting** | Any static file server — zero dependencies, zero build |
 
@@ -49,10 +49,10 @@ The whole app runs from a single HTML file that loads `.jsx` and `.js` sources f
 
 - 🗺️ **Route editor** — add, remove, and reorder city stops with date + nights
 - 🔍 **City search** — find any city worldwide via Open-Meteo geocoding
-- 🌡️ **Weather engine** — 14-day forecasts for near-future trips, climate normals for everything else
-- 👔 **Outfit generator** — three looks per stop from a curated wardrobe across five style profiles
+- 🌡️ **Live weather** — real 16-day forecasts from Open-Meteo for near-future trips, climate normals as silent fallback
+- 👔 **Generative outfit engine** — thousands of unique looks from 67 archetypes × 23 fabrics × 11 cuts × 12 patterns × 35 colors, shaped by 18 style profiles
 - 👗 **Dress & skirt support** — dresses replace base+bottom as a single hero piece in warm weather
-- 🌸 **Pattern system** — garments carry print types (stripe, check, dot, floral, geo) rendered as SVG pattern fills
+- 🌸 **Pattern system** — garments carry print types (stripe, check, dot, floral, geo, houndstooth, plaid, abstract, animal, paisley, colorblock) rendered as SVG pattern fills
 - ✏️ **SVG moodboard** — fashion illustration silhouettes instead of stock photos
 - 🧳 **Packing list** — deduplicated across all stops, annotated with quantities and categories
 - 🛍️ **Shop links** — click any garment to search Zalando, ASOS, or Uniqlo
@@ -86,16 +86,19 @@ src/
 
 ## 🧥 Style Profiles
 
-| Profile | Character |
+18 styles in four groups:
+
+| Group | Styles |
 |---|---|
-| **minimalist** | 🤍 Clean lines, tonal palettes, restrained silhouettes |
-| **parisienne** | 🧣 Effortless layering, muted naturals, silk and wool |
-| **avantgarde** | 🖤 Asymmetry, texture contrast, statement outerwear |
-| **utility** | 🥾 Functional pockets, technical fabrics, muted earth tones |
-| **kawaii** | 🎀 Pastel accents, playful prints, layered soft pieces |
+| **CLASSIC** | minimalist · parisienne · preppy · old-money · scandi |
+| **EXPRESSIVE** | kawaii · romantic · bohemian · cottagecore · maximalist |
+| **EDGE** | avantgarde · grunge · streetwear · dark-academia · art-deco |
+| **FUNCTIONAL** | utility · athleisure · coastal |
+
+Each style shapes fabric choices, cuts, patterns, color palettes, layering, and outfit naming.
 
 ---
 
 ## ☁️ No API Keys Required
 
-City search and geocoding use the [Open-Meteo Geocoding API](https://open-meteo.com/en/docs/geocoding-api) — free, no registration. Climate normals are built-in for a curated set of cities; dynamic profiles are synthesised from latitude for all others.
+City search uses the [Open-Meteo Geocoding API](https://open-meteo.com/en/docs/geocoding-api) and live weather uses the [Open-Meteo Forecast API](https://open-meteo.com/en/docs) — both free, no registration, open CORS. Climate normals are built-in for 12 curated cities; dynamic profiles are synthesised from latitude for all others. If the forecast API is unreachable, the app falls back silently to climate normals.

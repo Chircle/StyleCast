@@ -126,7 +126,16 @@ function App() {
 
   const t = SC_I18N[lang] || SC_I18N.en;
   const controls = { style, scheme, mood, units, lang, dark };
-  const trip = uM(() => SC.planTrip(route, controls), [route, style, scheme, mood]);
+
+  // Prefetch live weather when route changes; bump version to re-render trip
+  const [weatherVer, setWeatherVer] = uS(0);
+  uE(() => {
+    let cancelled = false;
+    SC.prefetchWeather(route).then(() => { if (!cancelled) setWeatherVer(v => v + 1); }).catch(() => {});
+    return () => { cancelled = true; };
+  }, [route]);
+
+  const trip = uM(() => SC.planTrip(route, controls), [route, style, scheme, mood, weatherVer]);
 
   const state = { route, style, scheme, mood, units, lang, dark };
 
@@ -176,7 +185,7 @@ function App() {
                        state={state} onImportRoute={setRoute} />
           <div className="controls-row">
             <MoodSlider value={mood} onChange={setMood} t={t} />
-            <StyleChips value={style} onChange={setStyle} t={t} options={SC.STYLE_PROFILES} />
+            <StyleChips value={style} onChange={setStyle} t={t} options={SC.STYLE_PROFILES} groups={SC.STYLE_GROUPS} />
             <SchemeChips value={scheme} onChange={setScheme} t={t} schemes={SC.COLOR_SCHEMES} />
           </div>
         </section>
@@ -305,12 +314,19 @@ function TweaksPanel({ state, onSet, onClose, t }) {
       </div>
       <div className="tp-row">
         <label className="mono">{t.style}</label>
-        <div className="tp-chips">
-          {SC.STYLE_PROFILES.map(s => (
-            <button key={s} className={`chip sm ${state.style === s ? 'is-on':''}`}
-                    onClick={() => onSet({ style: s })}>
-              <span className="serif">{s}</span>
-            </button>
+        <div className="tp-chips chip-groups">
+          {SC.STYLE_GROUPS.map(g => (
+            <div key={g.label} className="chip-group">
+              <span className="mono kicker chip-group-label">{g.label}</span>
+              <div className="chips">
+                {g.styles.map(s => (
+                  <button key={s} className={`chip sm ${state.style === s ? 'is-on':''}`}
+                          onClick={() => onSet({ style: s })}>
+                    <span className="serif">{s}</span>
+                  </button>
+                ))}
+              </div>
+            </div>
           ))}
         </div>
       </div>
